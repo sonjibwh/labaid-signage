@@ -1,0 +1,164 @@
+name: Build Labaid players
+
+# Builds the Labaid-branded players from the public Tilecast v1.4.0 release
+# plus VR Bangla's changes, which live in bundle/ as git patches
+# (labaid-patches.tgz, base64 in four parts). Results are run artifacts:
+#
+#   labaid-windows-player-x86_64   labaid-player.exe + runtime/ (unpackaged)
+#   labaid-android-player-debug    labaid-android-player-debug.apk
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+concurrency:
+  group: labaid-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPO: gbyo/tilecast
+  UPSTREAM_REF: v1.4.0
+
+jobs:
+  windows:
+    name: Windows player (x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The patches carry LF line endings; keep the checkout byte-identical.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          path: labaid
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_REF }}
+          path: src
+          persist-credentials: false
+      - name: Apply the Labaid changes
+        run: |
+          set -euo pipefail
+          cat labaid/bundle/labaid-patches.tgz.b64.part* | base64 -d > "$RUNNER_TEMP/patches.tgz"
+          echo "$(cat labaid/bundle/labaid-patches.tgz.sha256)  $RUNNER_TEMP/patches.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/patches"
+          tar -xzf "$RUNNER_TEMP/patches.tgz" -C "$RUNNER_TEMP/patches"
+          cd src
+          git -c user.name="VR Bangla" -c user.email="dev@vrbangla.com" am "$RUNNER_TEMP"/patches/*.patch
+          git log --oneline -8
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the player runtime
+        working-directory: src
+        run: |
+          npm ci
+          npm run build --workspace @tilecast/player-runtime
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src/target
+          key: labaid-windows-${{ hashFiles('src/Cargo.lock', 'src/rust-toolchain.toml') }}
+      - name: Build the player
+        working-directory: src
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-pc-windows-msvc
+          cargo build --release --target x86_64-pc-windows-msvc -p tilecast-windows --bin tilecast-windows
+      - name: Stage the unpackaged player
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/labaid-player"
+          mkdir -p "$out"
+          cp src/target/x86_64-pc-windows-msvc/release/tilecast-windows.exe "$out/labaid-player.exe"
+          cp -R src/packages/player-runtime/dist/runtime "$out/runtime"
+          test -f "$out/runtime/runtime-manifest.json"
+          printf '%s\r\n' \
+            'Labaid Player for Windows (test build, unpackaged).' \
+            '' \
+            'Keep labaid-player.exe and the runtime folder together.' \
+            'Run it from PowerShell to see the log:' \
+            '  .\labaid-player.exe run --pair http://localhost:8080' \
+            'The player covers the primary monitor. Stop it with Ctrl+C.' > "$out/README.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: labaid-windows-player-x86_64
+          path: ${{ runner.temp }}/labaid-player
+          if-no-files-found: error
+          retention-days: 30
+
+  android:
+    name: Android player (debug APK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: labaid
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ env.UPSTREAM_REF }}
+          path: src
+          persist-credentials: false
+      - name: Apply the Labaid changes
+        run: |
+          set -euo pipefail
+          cat labaid/bundle/labaid-patches.tgz.b64.part* | base64 -d > "$RUNNER_TEMP/patches.tgz"
+          echo "$(cat labaid/bundle/labaid-patches.tgz.sha256)  $RUNNER_TEMP/patches.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/patches"
+          tar -xzf "$RUNNER_TEMP/patches.tgz" -C "$RUNNER_TEMP/patches"
+          cd src
+          git -c user.name="VR Bangla" -c user.email="dev@vrbangla.com" am "$RUNNER_TEMP"/patches/*.patch
+          git log --oneline -8
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the player runtime
+        working-directory: src
+        run: |
+          npm ci
+          npm run build --workspace @tilecast/player-runtime
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin/cargo-ndk*
+            src/target
+          key: labaid-android-${{ hashFiles('src/Cargo.lock', 'src/rust-toolchain.toml') }}-cargo-ndk-4.1.2
+      - run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - run: cargo ndk --version 2>/dev/null | grep -qx 'cargo-ndk 4.1.2' || cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Install the pinned NDK
+        run: |
+          # Must match tilecastNdkVersion in app/build.gradle.kts.
+          yes | sdkmanager --licenses >/dev/null
+          sdkmanager --install "ndk;29.0.14206865"
+      - name: Assemble
+        working-directory: src/apps/player-android
+        run: ./gradlew assembleDebug
+      - name: Name the APK
+        run: cp src/apps/player-android/app/build/outputs/apk/debug/app-debug.apk labaid-android-player-debug.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: labaid-android-player-debug
+          path: labaid-android-player-debug.apk
+          if-no-files-found: error
+          retention-days: 30
